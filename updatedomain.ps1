@@ -1,4 +1,5 @@
-[CmdletBinding(SupportsShouldProcess=$true, ConfirmImpact='High')]
+
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param()
 
 Import-Module ActiveDirectory
@@ -16,59 +17,66 @@ $Users = Get-ADUser -Filter * `
 
 foreach ($User in $Users) {
 
-    # Skip users without a UPN
     if (-not $User.UserPrincipalName) { continue }
 
     $UPN = $User.UserPrincipalName
 
-    # Skip users already on the new domain
+    # Skip users already on new domain
     if ($UPN -like "*@$NewDomain") { continue }
 
-    # Only process users on old domains
+    # Only process users from old domains
     if (-not ($OldDomains | Where-Object { $UPN -like "*@$_" })) {
         continue
     }
 
-    $SamAccountName = $User.SamAccountName
-    $LocalPart      = $UPN.Split("@")[0]
+    $Sam = $User.SamAccountName
+    $LocalPart = $UPN.Split("@")[0]
 
-    $NewUPN         = "$LocalPart@$NewDomain"
+    $NewUPN = "$LocalPart@$NewDomain"
     $NewPrimarySMTP = "SMTP:$LocalPart@$NewDomain"
 
-    # Ensure proxyAddresses is treated as an array
-    $ProxyAddresses = @()
+    # ===== BUILD CLEAN PROXY ADDRESS LIST =====
+    $Proxy = @()
+
     if ($User.proxyAddresses) {
-        $ProxyAddresses = @($User.proxyAddresses)
+        $Proxy = $User.proxyAddresses | Sort-Object -Unique
     }
 
-    # Demote existing primary SMTP
-    $ProxyAddresses = $ProxyAddresses | ForEach-Object {
-        if ($_ -cmatch "^SMTP:") {
-            $_ -replace "^SMTP:", "smtp:"
-        }
-        else {
+    # Demote any existing primary SMTP
+    $Proxy = $Proxy | ForEach-Object {
+        if ($_ -cmatch '^SMTP:') {
+            $_.Replace('SMTP:', 'smtp:')
+        } else {
             $_
         }
     }
 
-    # Add new primary SMTP if missing
-    if ($ProxyAddresses -notcontains $NewPrimarySMTP) {
-        $ProxyAddresses += $NewPrimarySMTP
+    # Remove any old instance of the new address
+    $Proxy = $Proxy | Where-Object {
+        $_ -notmatch "^smtp:$LocalPart@" -and $_ -notmatch "^SMTP:$LocalPart@"
     }
 
+    # Add new primary SMTP
+    $Proxy += $NewPrimarySMTP
+
+    # Ensure final unique list
+    $Proxy = $Proxy | Sort-Object -Unique
+
+    # ===== BUILD PARAMS FOR SET-ADUSER =====
     $SetParams = @{
         UserPrincipalName = $NewUPN
-        Replace           = @{ proxyAddresses = $ProxyAddresses }
+        Replace           = @{ proxyAddresses = $Proxy }
     }
 
+    # Only update mail attribute if it originally existed
     if ($User.mail) {
-        $SetParams.EmailAddress = "$LocalPart@$NewDomain"
+        $SetParams.Replace.mail = "$LocalPart@$NewDomain"
     }
 
-    $Action = "Change UPN: $UPN -> $NewUPN; Set Primary SMTP: $LocalPart@$NewDomain; Update proxyAddresses"
+    $Action = "UPN → $NewUPN; Primary SMTP → $LocalPart@$NewDomain"
 
-    if ($PSCmdlet.ShouldProcess($SamAccountName, $Action)) {
+    if ($PSCmdlet.ShouldProcess($Sam, $Action)) {
         Set-ADUser $User @SetParams
-        Write-Host "Updated $SamAccountName → $NewUPN"
+        Write-Host "Updated $Sam → $NewUPN"
     }
 }
